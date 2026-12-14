@@ -296,6 +296,7 @@
   var shelvesMap = {};   // shelf -> entry
   var staffList = [];    // [{id,name,birthday_month,birthday_day,sort_order}]
   var shiftsList = [];   // [{id,staff_id,shift_date,start_time,end_time,note}]
+  var bottleShares = []; // [{id,bottle_id,customer_id}] 他のお客様とのボトル共有
   var activeTab = "customers";
   var openCustomerId = null;
   var staffNameCache = "";
@@ -327,6 +328,19 @@
 
   function activeBottlesList(){ var out=[]; bottles.forEach(function(b){ if(b.status==="active") out.push(b); }); return out; }
   function bottlesForCustomer(cid){ return activeBottlesList().filter(function(b){ return b.customerId===cid; }); }
+  // ボトルの共有相手(他のお客様)の一覧
+  function shareRowsForBottle(bottleId){
+    return bottleShares.filter(function(s){ return s.bottle_id===bottleId; }).map(function(s){
+      var c = customers.get(s.customer_id);
+      return {id:s.id, customerId:s.customer_id, customerName:c?c.name:"(削除済みのお客様)"};
+    });
+  }
+  // このお客様と共有されている、他のお客様のボトル一覧(現在キープ中のもののみ)
+  function bottlesSharedWithCustomer(cid){
+    var bottleIds = bottleShares.filter(function(s){ return s.customer_id===cid; }).map(function(s){ return s.bottle_id; });
+    if(bottleIds.length===0) return [];
+    return activeBottlesList().filter(function(b){ return bottleIds.indexOf(b.id)!==-1; });
+  }
   function bottlesForShelf(shelf){ return activeBottlesList().filter(function(b){ return b.shelf===shelf; }); }
   function slotOccupant(shelf, slot){ var found=null; activeBottlesList().forEach(function(b){ if(b.shelf===shelf && Number(b.slot)===Number(slot)) found=b; }); return found; }
   function shelfCapacity(key){ var s=shelvesMap[key]; return (s && s.capacity) ? s.capacity : 50; }
@@ -471,7 +485,7 @@
     });
     historyRows.forEach(function(h){
       var b = bottles.get(h.bottle_id);
-      if(b) b.history.push({id:h.id, date:h.event_date, type:h.type, staff:h.staff, note:h.note});
+      if(b) b.history.push({id:h.id, date:h.event_date, type:h.type, staff:h.staff, note:h.note, drinkerCustomerId:h.drinker_customer_id||null});
     });
   }
 
@@ -483,11 +497,12 @@
       sb.from("bottle_history").select("*"),
       sb.from("shelf_settings").select("*").order("sort_order", {ascending:true}),
       sb.from("staff").select("*").order("sort_order", {ascending:true}),
-      sb.from("shifts").select("*")
+      sb.from("shifts").select("*"),
+      sb.from("bottle_shares").select("*")
     ]).then(function(results){
       // 最初の5つ(顧客・来店・ボトル・ボトル履歴・棚設定)はこれまで通り必須。
-      // staff/shifts はまだSQLを実行していない環境でも他の機能が壊れないよう、
-      // エラーなら空扱いにして続行する(スタッフ管理SQL未実行の猶予期間のため)。
+      // staff/shifts/bottle_shares はまだSQLを実行していない環境でも他の機能が壊れないよう、
+      // エラーなら空扱いにして続行する(追加機能のSQL未実行の猶予期間のため)。
       var coreResults = results.slice(0,5);
       var err = coreResults.find(function(r){ return r.error; });
       if(err){ setStatus("error", "データ取得エラー"); console.error(err.error); return; }
@@ -496,7 +511,9 @@
       rebuildShelvesMap();
       staffList = (results[5] && !results[5].error) ? (results[5].data||[]) : [];
       shiftsList = (results[6] && !results[6].error) ? (results[6].data||[]) : [];
+      bottleShares = (results[7] && !results[7].error) ? (results[7].data||[]) : [];
       if(results[5] && results[5].error){ console.warn("staff テーブル未設定の可能性があります:", results[5].error); }
+      if(results[7] && results[7].error){ console.warn("bottle_shares テーブル未設定の可能性があります:", results[7].error); }
       setStatus("online", "共有データ接続中");
       render();
     }).catch(function(e){ setStatus("error","接続エラー"); console.error(e); });
@@ -514,6 +531,7 @@
       .on("postgres_changes", {event:"*", schema:"public", table:"shelf_settings"}, scheduleRefetch)
       .on("postgres_changes", {event:"*", schema:"public", table:"staff"}, scheduleRefetch)
       .on("postgres_changes", {event:"*", schema:"public", table:"shifts"}, scheduleRefetch)
+      .on("postgres_changes", {event:"*", schema:"public", table:"bottle_shares"}, scheduleRefetch)
       .subscribe();
   }
 
@@ -606,7 +624,8 @@
       sb.from("customers").update({updated_at:nowIso()}).eq("id", customerId).then(function(){});
     });
     if(bottleId){
-      sb.from("bottle_history").insert({bottle_id:bottleId, event_date:d, type:"visit", staff:staff, note:note||""}).then(function(){
+      // drinker_customer_id: このボトルを実際に飲んだお客様。共有ボトルの場合、ボトルの持ち主と異なることがある。
+      sb.from("bottle_history").insert({bottle_id:bottleId, event_date:d, type:"visit", staff:staff, note:note||"", drinker_customer_id:customerId}).then(function(){
         sb.from("bottles").update({updated_at:nowIso()}).eq("id", bottleId).then(function(){});
       });
     }
@@ -794,6 +813,35 @@
       sb.from("shifts").delete().eq("id", id).then(function(res){
         if(res.error){ handleDbError(res.error); return; }
         toast("削除しました"); closeModal();
+      });
+    });
+  }
+
+  // ---------- ボトルの共有(別のお客様が同じボトルを飲めるようにする) ----------
+  function addBottleShare(bottleId, customerName){
+    var name = (customerName||"").trim();
+    if(!name){ toast("お客様名を入力してください"); return; }
+    var cust = findCustomerByName(name);
+    if(!cust){ toast("登録済みのお客様名を選んでください(見つかりません)"); return; }
+    var b = bottles.get(bottleId);
+    if(b && cust.id === b.customerId){ toast("ボトルの持ち主と同じお客様です"); return; }
+    if(shareRowsForBottle(bottleId).some(function(s){ return s.customerId === cust.id; })){ toast("すでに共有済みです"); return; }
+    sb.from("bottle_shares").insert({bottle_id:bottleId, customer_id:cust.id}).select().single().then(function(res){
+      if(res.error){ handleDbError(res.error); return; }
+      bottleShares.push(res.data);
+      toast("共有相手に「"+cust.name+"」を追加しました");
+      renderCustomerResults();
+      openBottleModal(bottleId);
+    });
+  }
+  function removeBottleShare(shareId, bottleId){
+    showConfirm("この共有を解除します。よろしいですか？", function(){
+      sb.from("bottle_shares").delete().eq("id", shareId).then(function(res){
+        if(res.error){ handleDbError(res.error); return; }
+        bottleShares = bottleShares.filter(function(s){ return s.id !== shareId; });
+        toast("共有を解除しました");
+        renderCustomerResults();
+        openBottleModal(bottleId);
       });
     });
   }
@@ -1037,6 +1085,19 @@
           '<button type="button" class="timeline-edit-btn" data-action="edit-visit" data-id="'+v.id+'" data-date="'+(v.date||"")+'" data-note="'+escapeHtml(v.note||"")+'">編集</button>'+
           '</div>';
       }).join("") || '<p class="empty-note">記録はまだありません。</p>';
+      var sharedBottles = bottlesSharedWithCustomer(c.id);
+      var sharedRowsHtml = sharedBottles.length===0 ? "" :
+        '<div class="section-sub" style="margin:4px 0 6px;">共有されているボトル</div>'+
+        '<div style="display:flex; flex-direction:column; gap:8px; margin-bottom:8px;">'+
+        sharedBottles.map(function(b){
+          return '<div class="bottle-mini"><div class="info"><div class="nm">'+escapeHtml(b.bottleName)+' <span class="badge tier-mid">'+escapeHtml(b.customerName)+'さんのボトル</span></div>'+
+            '<div class="loc">'+escapeHtml(shelfLabel(b.shelf))+(b.slot?(" "+b.slot):" (位置未設定)")+' ・ 残 '+remLabel(b.remaining)+'</div></div>'+
+            '<div style="display:flex; gap:6px; flex:none;">'+
+              '<button class="btn btn-secondary btn-sm" data-action="log-visit" data-id="'+c.id+'" data-bottle="'+b.id+'">来店を記録</button>'+
+              '<button class="btn btn-secondary btn-sm" data-action="open-bottle" data-id="'+b.id+'">詳細</button>'+
+            '</div></div>';
+        }).join("")+
+        '</div>';
 
       return '<div class="cust-card"><div class="cust-top" data-action="toggle-customer" data-id="'+c.id+'">'+
         '<div><div class="cust-name-row"><span class="cust-name">'+escapeHtml(c.name)+'</span><span class="badge '+tier.cls+'">'+tier.label+'</span></div>'+
@@ -1050,6 +1111,7 @@
             '<div class="field" style="margin-bottom:0;"><label for="bdayd_'+c.id+'">誕生日</label><input type="number" min="1" max="31" id="bdayd_'+c.id+'" data-cust-bday-day="'+c.id+'" value="'+(c.birthday_day||"")+'" placeholder="日"></div>'+
           '</div>'+
           '<div style="display:flex; flex-direction:column; gap:8px;">'+bottleRows+'</div>'+
+          sharedRowsHtml+
           '<div class="cust-actions"><button class="btn btn-secondary btn-sm" data-action="log-visit" data-id="'+c.id+'">来店を記録</button>'+
             '<button class="btn btn-secondary btn-sm" data-action="prefill-add" data-name="'+escapeHtml(c.name)+'">ボトルを追加</button>'+
             '<button class="btn btn-danger btn-sm" data-action="delete-customer" data-id="'+c.id+'">顧客を削除</button></div>'+
@@ -1312,12 +1374,28 @@
     }).join("");
     var hist = (b.history||[]).slice().reverse().map(function(h){
       var lbl = {in:"入店",visit:"更新",moved:"移動",remaining:"残量",staff:"担当変更",finished:"終了"}[h.type] || h.type;
+      var drinkerTag = "";
+      if(h.drinkerCustomerId && h.drinkerCustomerId !== b.customerId){
+        var dc = customers.get(h.drinkerCustomerId);
+        drinkerTag = ' <span class="badge tier-mid">'+escapeHtml(dc?dc.name:"(削除済み)")+'さんが利用</span>';
+      }
       return '<div class="timeline-row"><span class="td">'+fmtDateShort(h.date)+'</span>'+
-        '<span class="tx">'+lbl+' ・ '+escapeHtml(h.staff||"")+(h.note?(" — "+escapeHtml(h.note)):"")+'</span>'+
+        '<span class="tx">'+lbl+' ・ '+escapeHtml(h.staff||"")+(h.note?(" — "+escapeHtml(h.note)):"")+drinkerTag+'</span>'+
         '<button type="button" class="timeline-edit-btn" data-action="edit-bottlehist" data-id="'+h.id+'" data-date="'+(h.date||"")+'" data-note="'+escapeHtml(h.note||"")+'">編集</button>'+
         '</div>';
     }).join("") || '<p class="empty-note">記録はまだありません。</p>';
     var photoHtml = b.photoDataUrl ? '<img class="photo-thumb" style="width:100%;height:140px;" src="'+b.photoDataUrl+'">' : '<p class="empty-note">写真は登録されていません。</p>';
+
+    var shareRows = shareRowsForBottle(b.id);
+    var shareListHtml = shareRows.length===0 ? '<p class="empty-note">共有相手は登録されていません。</p>' :
+      shareRows.map(function(s){
+        return '<div class="bday-list-row"><span>'+escapeHtml(s.customerName)+'</span>'+
+          '<button type="button" class="btn btn-danger btn-sm" data-action="delete-share" data-id="'+s.id+'" data-bottle="'+b.id+'">解除</button></div>';
+      }).join("");
+    var shareExcludeIds = [b.customerId].concat(shareRows.map(function(s){ return s.customerId; }));
+    var shareCustDatalist = '<datalist id="shareCustDatalist">'+Array.from(customers.values())
+      .filter(function(c){ return shareExcludeIds.indexOf(c.id)===-1; })
+      .map(function(c){ return '<option value="'+escapeHtml(c.name)+'">'; }).join("")+'</datalist>';
 
     document.getElementById("modalRoot").innerHTML =
       '<div class="modal-backdrop" data-action="close-modal"><div class="modal-sheet" id="modalSheet">'+
@@ -1343,6 +1421,16 @@
           '<button class="btn btn-secondary btn-sm" data-action="log-visit" data-id="'+b.customerId+'" data-bottle="'+b.id+'">来店を記録</button>'+
           (b.status==="active" ? '<button class="btn btn-secondary btn-sm" data-action="finish-bottle" data-id="'+b.id+'">終了(空瓶)にする</button>' : '')+
           '<button class="btn btn-danger btn-sm" data-action="delete-bottle" data-id="'+b.id+'">完全削除</button></div>'+
+        '<hr class="sep"><div class="section-sub" style="margin-bottom:2px;">共有相手</div>'+
+          '<p class="helper-text" style="margin:0 0 8px;">登録した相手のページにも、このボトルが表示され、来店の記録ができるようになります。</p>'+
+          shareListHtml+
+          '<form id="shareAddForm" style="margin-top:8px;">'+
+            '<input type="hidden" id="sa_bottle" value="'+b.id+'">'+
+            '<div class="field-row" style="align-items:flex-end;">'+
+              '<div class="field" style="margin-bottom:0;"><label for="sa_customer">お客様名</label><input type="text" id="sa_customer" list="shareCustDatalist" autocomplete="off" placeholder="登録済みのお客様名"></div>'+
+              '<button type="submit" class="btn btn-secondary btn-sm">＋共有</button>'+
+            '</div>'+
+          '</form>'+shareCustDatalist+
         '<hr class="sep"><div class="section-sub" style="margin-bottom:6px;">履歴</div><div class="timeline">'+hist+'</div>'+
       '</div></div>';
 
@@ -1590,6 +1678,7 @@
     if(action === "cal-next"){ calMonth++; if(calMonth>12){ calMonth=1; calYear++; } renderCalendar(); return; }
     if(action === "open-day"){ openDayModal(actionEl.dataset.date); return; }
     if(action === "delete-shift"){ deleteShift(actionEl.dataset.id); return; }
+    if(action === "delete-share"){ removeBottleShare(actionEl.dataset.id, actionEl.dataset.bottle); return; }
     if(action === "prefill-add"){
       setTab("add");
       setTimeout(function(){ var el = document.getElementById("f_customerName"); if(el){ el.value = actionEl.dataset.name; el.focus(); } }, 30);
@@ -1729,6 +1818,13 @@
       var shEnd = document.getElementById("sh_end").value || null;
       var shNote = document.getElementById("sh_note").value || "";
       addShift(shStaff, shDate, shStart, shEnd, shNote);
+      return;
+    }
+    if(e.target.id === "shareAddForm"){
+      e.preventDefault();
+      var saBottle = document.getElementById("sa_bottle").value;
+      var saName = document.getElementById("sa_customer").value;
+      addBottleShare(saBottle, saName);
       return;
     }
     if(e.target.id === "dayVisitAddForm"){
